@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 语法检查
+        run: python -m compileall -q build.py tools tests
+
+      - name: 单元测试（v1/v2 签名、可重复构建、防篡改）
+        run: python -m unittest discover -s tests -v
+
+      - name: 自检脚本可用
+        run: python tools/verify_apk.py --help > /dev/null

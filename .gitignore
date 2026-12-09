@@ -4,3 +4,4 @@ signing_key.pem
 .signing/
 .build_icons/
 __pycache__/
+tests/_work/

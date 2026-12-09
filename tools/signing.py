@@ -276,7 +276,8 @@ def build_v2_block(entries_bytes, cd_bytes, eocd_template, priv, cert, spki):
 # ------------------------------------------------------------------ surgical zip
 def read_original_entries(path):
     import zipfile
-    raw = open(path, 'rb').read()
+    with open(path, 'rb') as f:
+        raw = f.read()
     z = zipfile.ZipFile(path)
     entries = []
     for info in z.infolist():
@@ -410,12 +411,14 @@ def assemble(original_apk, replacements, new_files, priv, cert, serial, spki, ou
     eocd = bytearray(eocd_tpl)
     struct.pack_into('<I', eocd, 16, len(entries_bytes) + len(v2block))
     apk = entries_bytes + v2block + cd + bytes(eocd)
-    open(out_path, 'wb').write(apk)
+    with open(out_path, 'wb') as f:
+        f.write(apk)
     return len(apk)
 
 
 def load_priv(path):
-    pem = open(path, 'rb').read()
+    with open(path, 'rb') as f:
+        pem = f.read()
     lines = [l.strip() for l in pem.split(b'\n')]
     b64part = b''.join(l for l in lines if l and not l.startswith(b'-----'))
     der_bytes = base64.b64decode(b64part)
