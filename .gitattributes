@@ -1,0 +1,2 @@
+# Windows 批处理必须保留 CRLF，否则部分系统上 cmd 解析异常
+*.cmd -text
