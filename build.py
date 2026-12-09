@@ -3,17 +3,25 @@
 """Spectroid 汉化 + 玻璃 UI 一键构建工具（纯 Python，无外部依赖，可离线运行）
 
 用法:
-    python build.py 原版.apk [输出.apk]
+    python build.py 原版.apk [输出.apk] [--key 密钥.pem] [--new-key] [--no-v2]
 
 流程:
     1. 汉化: 将 translations.json 的中文写入 resources.arsc 的字符串池并重定向条目
     2. 美化: 深色玻璃窗口底色、霓虹频谱配色、玻璃设置项、新启动图标
     3. 重打包: 外科手术式重建 zip(未改动文件逐字节保留) + v1/v2 签名
 
+签名:
+    首次运行会在 .signing/spectroid-hanhua.pem 生成 RSA-2048 密钥并复用,
+    因此多次构建的签名一致, 可以直接覆盖升级(保留设置)。
+    删掉该文件或在另一台机器上构建会得到新签名, 需要先卸载旧版。
+    --key 指定密钥文件, --new-key 强制重新生成密钥, --no-v2 只做 v1 签名。
+
 注意:
-    - 需要提供你自己合法获取的原版 Spectroid APK(Google Play / apkmirror)
-    - 生成结果需要自签名后安装(如 MT 管理器), 与原版签名不同, 无法覆盖升级
+    - 需要提供你自己合法获取的原版 Spectroid APK(Google Play / apkmirror), 版本 1.1.2
+    - 输出 APK 已自带签名, 可直接安装; 与原版签名不同, 首次需先卸载原版
+    - 不要再用 MT 管理器对输出 APK 重新签名, 重签会换掉签名, 之后就覆盖升级不了
 """
+import hashlib
 import json
 import os
 import shutil
@@ -158,10 +166,31 @@ def gen_icons(out_dir):
 
 
 # ---------------------------------------------------------------- 主流程
-def build(original_apk, out_apk):
-    import zipfile
+DEFAULT_KEY = os.path.join(HERE, '.signing', 'spectroid-hanhua.pem')
+
+
+def load_or_create_key(path, new_key=False):
+    """复用已有密钥, 保证多次构建签名一致(可覆盖升级)。"""
+    if os.path.exists(path) and not new_key:
+        print('      签名密钥: %s (复用)' % path)
+        return signing.load_priv(path)
     priv = signing.gen_rsa(2048)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    signing.save_priv(path, priv)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    print('      签名密钥: %s (新建, 请保留)' % path)
+    return priv
+
+
+def build(original_apk, out_apk, key_path=DEFAULT_KEY, new_key=False, make_v2=True):
+    import zipfile
+    priv = load_or_create_key(key_path, new_key)
     cert, serial, spki = signing.build_cert_and_spki(priv)
+    fp = hashlib.sha256(cert).hexdigest()[:40].upper()
+    print('      证书指纹: %s' % ':'.join(fp[i:i + 2] for i in range(0, 40, 2)))
 
     zin = zipfile.ZipFile(original_apk)
     arsc = zin.read('resources.arsc')
@@ -189,17 +218,41 @@ def build(original_apk, out_apk):
         'res/CG.png': (0, open(os.path.join(tmp, 'CG.png'), 'rb').read()),
     }
     print('[5/5] 重打包 + 签名...')
-    size = signing.assemble(original_apk, replacements, [], priv, cert, serial, spki, out_apk)
+    size = signing.assemble(original_apk, replacements, [], priv, cert, serial, spki, out_apk,
+                            make_v2=make_v2)
     shutil.rmtree(tmp, ignore_errors=True)
     print('完成: %s (%d bytes)' % (out_apk, size))
     print()
-    print('下一步: 用 MT 管理器对 %s 自签名后安装(需先卸载已装的 Spectroid)' % out_apk)
+    print('安装: 先卸载手机上的官方 Spectroid(签名不同), 再直接安装 %s —— 已自带签名, 无需再签。'
+          % out_apk)
+    print('升级: 保留 %s, 再次构建即可覆盖安装并保留设置。' % key_path)
+
+
+def main(argv):
+    args = list(argv)
+    key_path = DEFAULT_KEY
+    new_key = False
+    make_v2 = True
+    if '--no-v2' in args:
+        args.remove('--no-v2')
+        make_v2 = False
+    if '--new-key' in args:
+        args.remove('--new-key')
+        new_key = True
+    if '--key' in args:
+        i = args.index('--key')
+        if i + 1 >= len(args):
+            print('--key 需要一个密钥文件路径')
+            sys.exit(1)
+        key_path = args[i + 1]
+        del args[i:i + 2]
+    if not args:
+        print(__doc__)
+        sys.exit(1)
+    src = args[0]
+    dst = args[1] if len(args) > 1 else 'Spectroid_hanhua_glass.apk'
+    build(src, dst, key_path, new_key, make_v2)
 
 
 if __name__ == '__main__':
-    if len(sys.argv) < 2:
-        print(__doc__)
-        sys.exit(1)
-    src = sys.argv[1]
-    dst = sys.argv[2] if len(sys.argv) > 2 else 'Spectroid_hanhua_glass.apk'
-    build(src, dst)
+    main(sys.argv[1:])

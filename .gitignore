@@ -1,0 +1,6 @@
+# 生成产物
+*.apk
+signing_key.pem
+.signing/
+.build_icons/
+__pycache__/

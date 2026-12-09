@@ -44,15 +44,23 @@
 python build.py 原版.apk 输出.apk
 ```
 
-### 3. 签名并安装
+### 3. 安装
 
-生成的 APK 使用了与官方不同的签名，无法直接覆盖安装：
+生成的 APK **已经带好自签名，可以直接安装**（首次需要先卸载官方版，因为签名不同）：
 
-1. 手机安装 **MT 管理器** → 打开生成的 APK → 选择「签名」（自签名）→ 保存
-2. **先卸载手机上已安装的 Spectroid**（签名不同会冲突）
-3. 点击签名后的 APK 安装
+1. **先卸载**手机上已安装的官方 Spectroid（签名不同会冲突）
+2. 直接点击生成的 APK 安装即可
 
-> 为什么不自带可安装签名？应用本体非开源，仓库内不内置签名密钥；自签名也符合"工具 + 补丁"的定位。
+> **不要**再用 MT 管理器之类的工具给输出 APK 重签一遍：重签会换掉签名，之后就无法覆盖升级了。
+
+首次构建时会在 `.signing/spectroid-hanhua.pem` 生成一把 RSA-2048 密钥（已加入 `.gitignore`），之后每次构建都复用它，所以**同一台机器上重新构建的 APK 签名一致，可以直接覆盖安装、保留设置和测量数据**。
+
+- 想自定义密钥：`python build.py 原版.apk 输出.apk --key 我的密钥.pem`
+- 想强制换一把新密钥：加 `--new-key`（换密钥后必须卸载重装）
+- 只做 v1 签名（排查用）：加 `--no-v2`
+- 删掉 `.signing/` 或在另一台机器上构建，签名会变，同样需要先卸载旧版
+
+> 为什么仓库里不直接放一个 APK？应用本体是闭源商业软件，仓库只提供工具；分发整包属于再分发原应用，既违约也有下架风险。
 
 ## 📁 项目结构
 
@@ -69,6 +77,8 @@ python build.py 原版.apk 输出.apk
 └── README.md
 ```
 
+首次构建后会多出 `.signing/spectroid-hanhua.pem`（签名密钥，已 `.gitignore`，别删也别提交）。
+
 ## 🛠 技术原理
 
 | 模块 | 说明 |
@@ -76,7 +86,7 @@ python build.py 原版.apk 输出.apk
 | **汉化** | 解析 `resources.arsc` 的字符串池，把 83 条中文追加进池子，将 string 类型(default 配置)对应条目重定向到中文索引；法语等其它配置不受影响 |
 | **美化** | 主题袋(style bag)内联颜色值改写（windowBackground → 深蓝黑）；主布局给 `SpectrumView` 注入 11 个自定义颜色属性；启动图标用纯 Python 手写 PNG 生成器重绘 |
 | **重打包** | 外科手术式：未改动的文件（含压缩流）从原 APK 逐字节复制，只替换改动的条目；所有块 4 字节对齐（aapt2 规范），`resources.arsc` 对齐存储 |
-| **签名** | 纯 Python 实现 v1(JAR, SHA1withRSA) + v2(APK Signature Scheme v2, SHA-256) 双签名，RSA-2048 自签名证书 |
+| **签名** | 纯 Python 实现 v1(JAR, SHA1withRSA) + v2(APK Signature Scheme v2) 双签名：v2 覆盖 Signing Block 之前的全部字节（含 META-INF），内容摘要按 1 MB 分块（`0xa5`/`0x5a` 前缀），EOCD 的 CD 偏移按规范改写为 Block 起点；RSA-2048 密钥首次构建时生成并持久化，序列号由公钥派生，保证同一密钥多次构建得到同一张证书、可覆盖升级 |
 
 全程零外部依赖：不依赖 Java / apktool / aapt / apksigner / 网络。
 
@@ -84,8 +94,12 @@ python build.py 原版.apk 输出.apk
 
 **Q: 安装提示"解析失败 / 无法解析安装包"？**
 - 先卸载旧版 Spectroid（签名冲突）
-- 确认用了 MT 管理器签名后再安装
-- 不要直接在微信/QQ 里点开，先用 MT 管理器处理
+- 确认手机 Android 版本 ≥ 4.0（原版最低 API 14）
+- 确认 APK 结构完整：`python -m zipfile -t 输出.apk`
+- 不要直接覆盖安装到官方版上，签名不同必须先卸载
+
+**Q: 更新汉化版后设置/数据没了？**
+- 说明这次构建的签名和上次不一致（换了机器、删了 `.signing/`、或用了 `--new-key`）。保留 `.signing/spectroid-hanhua.pem` 并在同一台机器上构建，就可以直接覆盖升级
 
 **Q: 打开后秒闪退？**
 - 本工具生成的版本已在澎湃 OS 3（Android 16）上实测稳定；若闪退，请确认 APK 结构完整性（`python -m zipfile -t 输出.apk`），或提供闪退详情

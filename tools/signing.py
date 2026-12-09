@@ -10,14 +10,13 @@
 import base64
 import hashlib
 import os
-import random
+import secrets
 import struct
 import zlib
 
 MAGIC = b'APK Sig Block 42'
 V2_ID = 0x7109871a
-ALG_RSA_PKCS1_SHA256 = 0x0101
-DIGEST_SHA256 = 1
+ALG_RSA_PKCS1_SHA256 = 0x0103   # APK 签名算法 ID: RSASSA-PKCS1-v1_5 + SHA-256
 CHUNK = 1 << 20
 
 
@@ -33,7 +32,7 @@ def is_probable_prime(n, rounds=40):
         d //= 2
         r += 1
     for _ in range(rounds):
-        a = random.randrange(2, n - 2)
+        a = 2 + secrets.randbelow(n - 3)
         x = pow(a, d, n)
         if x == 1 or x == n - 1:
             continue
@@ -48,7 +47,7 @@ def is_probable_prime(n, rounds=40):
 
 def gen_prime(bits):
     while True:
-        n = random.getrandbits(bits) | (1 << (bits - 1)) | 1
+        n = secrets.randbits(bits) | (1 << (bits - 1)) | 1
         if is_probable_prime(n):
             return n
 
@@ -81,7 +80,7 @@ def der(tag, content):
 
 
 def der_int(n):
-    b = n.to_bytes((n.bit_length() + 7) // 8, 'big')
+    b = n.to_bytes((n.bit_length() + 7) // 8, 'big') or b'\x00'
     if b[0] & 0x80:
         b = b'\x00' + b
     return der(0x02, b)
@@ -146,9 +145,19 @@ def rsa_sign(priv, digest_oid, digest):
 
 
 # ------------------------------------------------------------------ X.509 + PKCS#7
-def build_cert_and_spki(priv, cn='Spectroid Hanhua'):
+def cert_serial(priv):
+    """从公钥派生固定序列号: 同一个密钥多次构建得到同一张证书, 才能覆盖升级。"""
+    n, e, _ = priv
+    h = hashlib.sha256()
+    h.update(n.to_bytes((n.bit_length() + 7) // 8, 'big'))
+    h.update(e.to_bytes(4, 'big'))
+    return int.from_bytes(h.digest()[:16], 'big') or 1
+
+
+def build_cert_and_spki(priv, cn='Spectroid Hanhua', serial=None):
     n, e, d = priv
-    serial = random.getrandbits(128)
+    if serial is None:
+        serial = cert_serial(priv)
     name = der_seq(der_set(der_seq(der_oid(2, 5, 4, 3), der_utf8(cn))))
     spki = der_seq(der_seq(OID_RSA, der_null()),
                    der_bitstr(der_seq(der_int(n), der_int(e))))
@@ -217,13 +226,17 @@ def build_sf(manifest_bytes, entries):
 
 
 # ------------------------------------------------------------------ v2 block
-def chunked_sha256(*sections):
+def chunked_sha256(*segments):
+    """APK v2 内容摘要: 每段按 1 MB 分块, 块摘要 sha256(0xa5 || u32 块长 || 块),
+    总摘要 sha256(0x5a || u32 块数 || 各块摘要拼接)。空段不产生块。"""
+    chunks = []
+    for seg in segments:
+        for i in range(0, len(seg), CHUNK):
+            chunks.append(seg[i:i + CHUNK])
     md = hashlib.sha256()
-    for sec in sections:
-        for i in range(0, len(sec), CHUNK):
-            chunk = sec[i:i + CHUNK]
-            md.update(struct.pack('<I', len(chunk)))
-            md.update(chunk)
+    md.update(b'\x5a' + struct.pack('<I', len(chunks)))
+    for chunk in chunks:
+        md.update(hashlib.sha256(b'\xa5' + struct.pack('<I', len(chunk)) + chunk).digest())
     return md.digest()
 
 
@@ -231,31 +244,33 @@ def lenpref(b):
     return struct.pack('<I', len(b)) + b
 
 
-def build_v2_block(entries_bytes, cd_bytes, eocd_template, block_offset, priv, cert, spki):
-    dummy = b'\x00' * 32
-    digests_d = struct.pack('<I', DIGEST_SHA256) + lenpref(dummy)
-    certs_d = lenpref(cert)
-    sd_d = lenpref(digests_d) + lenpref(certs_d) + lenpref(b'')
-    sig_d = rsa_sign(priv, OID_SHA256, hashlib.sha256(sd_d).digest())
-    signatures_d = struct.pack('<I', ALG_RSA_PKCS1_SHA256) + lenpref(sig_d)
-    signer_d = lenpref(sd_d) + lenpref(signatures_d) + lenpref(spki)
-    value_d = lenpref(signer_d)
-    pair_d = struct.pack('<II', V2_ID, len(value_d)) + value_d
-    block_size = 8 + 16 + len(pair_d)
-    block_end = block_offset + 8 + block_size
+def sig_pair(alg_id, data):
+    """length-prefixed pair of (uint32, length-prefixed bytes)。"""
+    return struct.pack('<III', 8 + len(data), alg_id, len(data)) + data
+
+
+def build_v2_block(entries_bytes, cd_bytes, eocd_template, priv, cert, spki):
+    """生成 APK Signing Block(v2)。
+
+    注意: entries_bytes 必须已经包含 META-INF/ 下的 v1 签名文件, 因为 v2 覆盖
+    Signing Block 之前的全部字节; 摘要口径是 CD 偏移字段改写为 Block 起点。
+    """
+    block_offset = len(entries_bytes)
     eocd = bytearray(eocd_template)
-    struct.pack_into('<I', eocd, 16, block_end)
+    struct.pack_into('<I', eocd, 16, block_offset)
     content_digest = chunked_sha256(entries_bytes, cd_bytes, bytes(eocd))
-    digests = struct.pack('<I', DIGEST_SHA256) + lenpref(content_digest)
-    signed_data = lenpref(digests) + lenpref(certs_d) + lenpref(b'')
+
+    digests = sig_pair(ALG_RSA_PKCS1_SHA256, content_digest)
+    certificates = lenpref(cert)
+    signed_data = lenpref(digests) + lenpref(certificates) + lenpref(b'')
     sig = rsa_sign(priv, OID_SHA256, hashlib.sha256(signed_data).digest())
-    signatures = struct.pack('<I', ALG_RSA_PKCS1_SHA256) + lenpref(sig)
+    signatures = sig_pair(ALG_RSA_PKCS1_SHA256, sig)
+
     signer = lenpref(signed_data) + lenpref(signatures) + lenpref(spki)
-    value = lenpref(signer)
-    pair = struct.pack('<II', V2_ID, len(value)) + value
-    block = struct.pack('<Q', block_size) + pair + struct.pack('<Q', block_size) + MAGIC
-    assert len(block) == block_size + 8
-    return block
+    value = lenpref(lenpref(signer))          # 序列(长度前缀) -> signers 序列 -> signer
+    pair = struct.pack('<Q', 4 + len(value)) + struct.pack('<I', V2_ID) + value
+    block_size = 8 + 16 + len(pair)
+    return struct.pack('<Q', block_size) + pair + struct.pack('<Q', block_size) + MAGIC
 
 
 # ------------------------------------------------------------------ surgical zip
@@ -279,7 +294,8 @@ def read_original_entries(path):
     return entries
 
 
-def assemble(original_apk, replacements, new_files, priv, cert, serial, spki, out_path):
+def assemble(original_apk, replacements, new_files, priv, cert, serial, spki, out_path,
+             make_v2=True):
     """replacements: {name: (method, data)}; new_files: [(name, data)] (stored).
     Signature files are appended at the end; unchanged entries are byte-exact."""
     import zipfile
@@ -381,20 +397,18 @@ def assemble(original_apk, replacements, new_files, priv, cert, serial, spki, ou
         body2 += lh + n.encode() + comp
         cdir2.append((n, 8, 0x0821, 0x0821, crc, len(comp), len(data), lho))
     entries_bytes = bytes(body2)
-    cdir = cdir2
 
     cd = b''
-    for name, method, mt, md, crc, csz, usz, off in cdir:
+    for name, method, mt, md, crc, csz, usz, off in cdir2:
         nb = name.encode('utf-8')
         cd += struct.pack('<IHHHHHHIIIHHHHHII', 0x02014b50, 768, 0, 0, method, mt, md,
                           crc, csz, usz, len(nb), 0, 0, 0, 0, 0x81b60000, off) + nb
-    eocd_tpl = struct.pack('<IHHHHIIH', 0x06054b50, 0, 0, len(cdir), len(cdir), len(cd), 0, 0)
-    block_offset = len(entries_bytes)
-    v2block = build_v2_block(entries_bytes, cd, eocd_tpl, block_offset, priv, cert, spki)
-    block_end = block_offset + len(v2block)
+    eocd_tpl = struct.pack('<IHHHHIIH', 0x06054b50, 0, 0, len(cdir2), len(cdir2), len(cd), 0, 0)
+    v2block = b''
+    if make_v2:
+        v2block = build_v2_block(entries_bytes, cd, eocd_tpl, priv, cert, spki)
     eocd = bytearray(eocd_tpl)
-    struct.pack_into('<I', eocd, 16, block_end)
-    struct.pack_into('<I', eocd, 12, len(cd))
+    struct.pack_into('<I', eocd, 16, len(entries_bytes) + len(v2block))
     apk = entries_bytes + v2block + cd + bytes(eocd)
     open(out_path, 'wb').write(apk)
     return len(apk)
@@ -402,7 +416,8 @@ def assemble(original_apk, replacements, new_files, priv, cert, serial, spki, ou
 
 def load_priv(path):
     pem = open(path, 'rb').read()
-    b64part = b''.join(pem.split(b'\n')[1:-1])
+    lines = [l.strip() for l in pem.split(b'\n')]
+    b64part = b''.join(l for l in lines if l and not l.startswith(b'-----'))
     der_bytes = base64.b64decode(b64part)
 
     def parse_len(b, i):
